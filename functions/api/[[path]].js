@@ -3182,9 +3182,10 @@ async function handleRequest({ request, env, params }) {
           const signingForm = new FormData()
           signingForm.append('p12', new File([p12Bytes], 'certificate.p12', { type: 'application/x-pkcs12' }))
           signingForm.append('mobileprovision', new File([profileBytes], 'profile.mobileprovision', { type: 'application/octet-stream' }))
-          if (requestIncreasedMemoryLimit) {
-            signingForm.append('entitlements', new File([profileMetadata.entitlementsXml], 'entitlements.plist', { type: 'application/xml' }))
-          }
+          // The selected Apple provisioning profile already contains the approved
+          // Increased Memory Limit entitlement. Do not override zsign's profile-derived
+          // entitlements with a second plist: zsign's DER encoder rejects some profile
+          // entitlement value types ("Unsupported Entitlements DER Type").
           signingForm.append('p12_password', password)
           signingForm.append('ipa_source_token', sourceToken)
           signingForm.append('ipa_size', String(ipaObject.size))

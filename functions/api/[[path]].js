@@ -423,11 +423,11 @@ function readProvisioningProfileMetadata(profileBytes) {
   // Preserve the complete entitlement dictionary from Apple's signed profile.
   // zsign's -e option replaces its default entitlement source, so never pass
   // a one-key plist that would drop application-identifier/keychain groups.
-  const entitlementsKey = xml.search(/<key>Entitlements<\\/key>\\s*<dict>/)
+  const entitlementsKey = xml.search(/<key>Entitlements<\/key>\s*<dict>/)
   let entitlementsXml = ''
   if (entitlementsKey >= 0) {
     const dictStart = xml.indexOf('<dict>', entitlementsKey)
-    const dictTokens = /<\\/?dict\\s*>/g
+    const dictTokens = /<\/?dict\s*>/g
     dictTokens.lastIndex = dictStart
     let depth = 0
     let token
@@ -467,7 +467,8 @@ function readProvisioningProfileMetadata(profileBytes) {
     deviceUdis: arrayFor('ProvisionedDevices').map(value => value.toUpperCase()),
     expiresAt: expiration.toISOString(),
     provisionedAllDevices: /<key>ProvisionsAllDevices<\/key>\s*<true\s*\/>/.test(xml),
-    increasedMemoryLimit
+    increasedMemoryLimit,
+    entitlementsXml
   }
 }
 function readP12SigningIdentity(p12Bytes, password) {

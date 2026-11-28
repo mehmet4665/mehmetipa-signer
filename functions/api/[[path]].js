@@ -3189,7 +3189,10 @@ async function handleRequest({ request, env, params }) {
           signingForm.append('ipa_source_token', sourceToken)
           signingForm.append('ipa_size', String(ipaObject.size))
           signingForm.append('ipa_name', ipaName)
-          if (requestIncreasedMemoryLimit) signingForm.append('bundle_id', ramApp.bundleIdentifier)
+          if (requestIncreasedMemoryLimit) {
+            signingForm.append('bundle_id', ramApp.bundleIdentifier)
+            signingForm.append('source_bundle_id', ramApp.sourceBundleIdentifier)
+          }
           signingForm.append('job_id', jobId)
 
           await writeProgress(4, 64, 'Zsign motoru başlatılıyor', '04/05 · Bu iş için ayrılmış özel Container başlatılıyor.')

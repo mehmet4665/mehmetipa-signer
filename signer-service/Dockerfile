@@ -16,6 +16,7 @@ COPY --from=zsign-build /src/zsign/bin/zsign /usr/local/bin/zsign
 COPY package.json ./
 RUN npm install --omit=dev --no-audit --no-fund
 COPY server.js ./
+RUN node --check server.js
 RUN mkdir -p /tmp/mehmetipa
 EXPOSE 8080
 USER node

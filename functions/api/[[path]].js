@@ -435,7 +435,7 @@ function readProvisioningProfileMetadata(profileBytes) {
       if (token[0].startsWith('</')) depth -= 1
       else depth += 1
       if (depth === 0) {
-        entitlementsXml = xml.slice(dictStart, dictTokens.lastIndex)
+        entitlementsXml = '<?xml version="1.0" encoding="UTF-8"?>\\n<plist version="1.0">' + xml.slice(dictStart, dictTokens.lastIndex) + '</plist>'
         break
       }
     }

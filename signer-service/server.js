@@ -111,6 +111,14 @@ app.post("/sign", upload.fields([
     const entitlements = req.files?.entitlements?.[0];
     const password = String(req.body?.p12_password || "");
     const sourceToken = String(req.body?.ipa_source_token || "");
+    const targetBundleId = String(req.body?.bundle_id || "").trim();
+    const sourceBundleId = String(req.body?.source_bundle_id || "").trim();
+    if (targetBundleId && !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(targetBundleId)) {
+      return res.status(400).json({ error: "Invalid target bundle identifier." });
+    }
+    if (sourceBundleId && !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(sourceBundleId)) {
+      return res.status(400).json({ error: "Invalid source bundle identifier." });
+    }
     let originalName = String(req.body?.ipa_name || "");
     let expectedSize = Number(req.body?.ipa_size || 0);
 
@@ -206,6 +214,9 @@ app.post("/sign", upload.fields([
       const original = await execFileAsync("python3", ["-c", "import zipfile,plistlib,sys,json; z=zipfile.ZipFile(sys.argv[1]); n=next((x for x in z.namelist() if x.startswith('Payload/') and x.count('/')==2 and x.endswith('.app/Info.plist')),None); p=plistlib.loads(z.read(n)) if n else {}; print(json.dumps({'id':p.get('CFBundleIdentifier','')}))", inputPath], { encoding: "utf8", maxBuffer: 1024 * 1024 });
       originalBundleId = String(JSON.parse(original.stdout).id || "");
       if (!/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(originalBundleId)) throw new Error("IPA içinde geçerli bir CFBundleIdentifier bulunamadı.");
+      if (sourceBundleId && originalBundleId !== sourceBundleId) {
+        throw new Error("Seçilen RAM uygulaması ile IPA içindeki Bundle ID eşleşmiyor. Dosya doğru emülatörün IPA'sı değil.");
+      }
     } catch (error) {
       return res.status(422).json({ error: "IPA uygulama kimliği okunamadı.", diagnostic: String(error?.message || error) });
     }
@@ -220,6 +231,7 @@ app.post("/sign", upload.fields([
       // Only the API attaches this file after confirming the Apple profile
       // contains the requested entitlement. It is the complete profile
       // Entitlements dictionary, not a one-key replacement plist.
+      if (targetBundleId) zsignArgs.push("-b", targetBundleId);
       if (entitlements) zsignArgs.push("-e", entitlementsPath);
       zsignArgs.push(
         // Zsign defaults to ZIP level 0 (store/no compression). Recompress
@@ -255,7 +267,8 @@ app.post("/sign", upload.fields([
     try {
       const parsed = await execFileAsync("python3", ["-c", "import zipfile,plistlib,sys,json; z=zipfile.ZipFile(sys.argv[1]); n=next((x for x in z.namelist() if x.startswith('Payload/') and x.count('/')==2 and x.endswith('.app/Info.plist')),None); p=plistlib.loads(z.read(n)) if n else {}; print(json.dumps({'id':p.get('CFBundleIdentifier',''),'version':p.get('CFBundleVersion',p.get('CFBundleShortVersionString','1.0'))}))", outputPath], { encoding: "utf8", maxBuffer: 1024 * 1024 });
       const metadata = JSON.parse(parsed.stdout);
-      if (!metadata.id || metadata.id !== originalBundleId) throw new Error("İmzalama Bundle ID bilgisini değiştirdi; işlem durduruldu.");
+      const expectedBundleId = targetBundleId || originalBundleId;
+      if (!metadata.id || metadata.id !== expectedBundleId) throw new Error("İmzalama Bundle ID bilgisini beklenen hedefe dönüştürmedi; işlem durduruldu.");
       appVersion = String(metadata.version || "1.0");
     } catch (error) {
       return res.status(422).json({ error: "Signed IPA installation metadata could not be verified.", diagnostic: String(error?.message || error) });
@@ -268,7 +281,7 @@ app.post("/sign", upload.fields([
       path: cachedPath,
       size: outputStat.size,
       fileName: downloadName,
-      bundleId: originalBundleId,
+      bundleId: targetBundleId || originalBundleId,
       version: appVersion,
       expiresAt: Date.now() + SIGNED_RESULT_TTL_MS,
     };

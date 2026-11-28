@@ -18,7 +18,7 @@ const SOURCE_URL = "http://ipa-source.internal/source";
 
 const upload = multer({
   dest: tmpdir(),
-  limits: { fileSize: MAX_IPA_BYTES, files: 3, fields: 12, parts: 16 },
+  limits: { fileSize: MAX_IPA_BYTES, files: 4, fields: 12, parts: 17 },
 });
 
 // A forwarding retry can reach the same container after the original request

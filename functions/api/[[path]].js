@@ -429,6 +429,7 @@ function readProvisioningProfileMetadata(profileBytes) {
     if (!match) return []
     return [...match[1].matchAll(/<string>([^<]*)<\/string>/g)].map(item => item[1].trim()).filter(Boolean)
   }
+  const increasedMemoryLimit = /<key>com\.apple\.developer\.kernel\.increased-memory-limit<\/key>\s*<true\s*\/>/.test(xml)
   const dateMatch = xml.match(/<key>ExpirationDate<\/key>\s*<date>([^<]+)<\/date>/)
   const applicationIdentifier = stringFor('application-identifier')
   const appMatch = applicationIdentifier.match(/^[A-Z0-9]{10}\.(.+)$/)
@@ -443,7 +444,8 @@ function readProvisioningProfileMetadata(profileBytes) {
     teamIdentifier: arrayFor('TeamIdentifier')[0] || '',
     deviceUdis: arrayFor('ProvisionedDevices').map(value => value.toUpperCase()),
     expiresAt: expiration.toISOString(),
-    provisionedAllDevices: /<key>ProvisionsAllDevices<\/key>\s*<true\s*\/>/.test(xml)
+    provisionedAllDevices: /<key>ProvisionsAllDevices<\/key>\s*<true\s*\/>/.test(xml),
+    increasedMemoryLimit
   }
 }
 function readP12SigningIdentity(p12Bytes, password) {
@@ -2667,6 +2669,7 @@ async function handleRequest({ request, env, params }) {
           const body = await readBody(request)
           jobId = String(body.job_id || '')
           const ipaName = String(body.file_name || '').trim().slice(0, 180)
+          const requestIncreasedMemoryLimit = body.increased_memory_limit === true
           if (!/^[0-9a-f-]{36}$/i.test(jobId)) return json({ success: false, error: 'İmza işlem kimliği geçersiz.' }, 400)
           if (!ipaName.toLowerCase().endsWith('.ipa')) return json({ success: false, error: 'Geçerli bir IPA dosyası seç.' }, 400)
 
@@ -2800,6 +2803,9 @@ async function handleRequest({ request, env, params }) {
             decryptSecret(cert.password_ciphertext, cert.password_iv, env.SIGNING_ENCRYPTION_KEY),
           ])
           const profileMetadata = readProvisioningProfileMetadata(profileBytes)
+          if (requestIncreasedMemoryLimit && !profileMetadata.increasedMemoryLimit) {
+            throw new Error("Bu cihazın Apple Ad Hoc profilinde Increased Memory Limit yetkisi yok. Apple bu entitlement'ı profile eklemeden bu seçeneği kullanamayız. Normal imzalama için seçeneği kapat.")
+          }
           if (!profileMetadata.deviceUdis.some(value => value.replace(/-/g, '') === signingDevice.udid.replace(/-/g, ''))) {
             throw new Error("Cihaza özel Ad Hoc profile içinde bu iPhone'un UDID bilgisi yok.")
           }

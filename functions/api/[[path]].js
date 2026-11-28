@@ -3227,6 +3227,9 @@ async function handleRequest({ request, env, params }) {
           if (!bundleId || !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(bundleId)) {
             throw new Error('İmzalı uygulamanın Bundle ID bilgisi geçersiz.')
           }
+          if (requestIncreasedMemoryLimit && bundleId !== ramApp.bundleIdentifier) {
+            throw new Error(ramApp.name + ' için imzalama motoru yeni Bundle ID desteğiyle güncellenmemiş. Yanlış Bundle ID ile kurulum dosyası vermemek için işlem durduruldu.')
+          }
           const signedSize = Number(signed.headers.get('content-length') || 0)
           if (signedSize > 550 * 1024 * 1024) throw new Error('İmzalı IPA çıktısı güvenli 550 MB sınırını aşıyor.')
           if (signedSize > 0 && signedSize < 1024) throw new Error('İmzalı IPA çıktısı geçersiz.')

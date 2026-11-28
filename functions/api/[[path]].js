@@ -510,7 +510,7 @@ const RAM_APP_PROFILES = [
     name: 'Madeira',
     sourceBundleIdentifier: 'com.willfaust.mythicemu',
     bundleIdentifier: 'com.mehmetipa.madeira',
-    filePattern: /madeira/i
+    filePattern: /madeira|mythicemu/i
   }
 ]
 

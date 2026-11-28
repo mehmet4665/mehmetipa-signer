@@ -62,6 +62,7 @@ app.post("/sign", upload.fields([
   { name: "ipa", maxCount: 1 },
   { name: "p12", maxCount: 1 },
   { name: "mobileprovision", maxCount: 1 },
+  { name: "entitlements", maxCount: 1 },
 ]), async (req, res) => {
   let workDir;
   const uploaded = Object.values(req.files || {}).flat();
@@ -107,6 +108,7 @@ app.post("/sign", upload.fields([
     const ipa = req.files?.ipa?.[0];
     const p12 = req.files?.p12?.[0];
     const profile = req.files?.mobileprovision?.[0];
+    const entitlements = req.files?.entitlements?.[0];
     const password = String(req.body?.p12_password || "");
     const sourceToken = String(req.body?.ipa_source_token || "");
     let originalName = String(req.body?.ipa_name || "");
@@ -136,11 +138,13 @@ app.post("/sign", upload.fields([
     const inputPath = path.join(workDir, "input.ipa");
     const p12Path = path.join(workDir, "certificate.p12");
     const profilePath = path.join(workDir, "profile.mobileprovision");
+    const entitlementsPath = path.join(workDir, "entitlements.plist");
     const outputPath = path.join(workDir, "signed.ipa");
 
     await Promise.all([
       rename(p12.path, p12Path),
       rename(profile.path, profilePath),
+      ...(entitlements ? [rename(entitlements.path, entitlementsPath)] : []),
     ]);
 
     if (ipa) {
@@ -209,15 +213,22 @@ app.post("/sign", upload.fields([
     let zsignOutput = "";
     let zsignErrorOutput = "";
     try {
-      const signingResult = await execFileAsync("zsign", [
+      const zsignArgs = [
         "-f", "-k", p12Path, "-p", password,
         "-m", profilePath,
+      ];
+      // Only the API attaches this file after confirming the Apple profile
+      // contains the requested entitlement. It is the complete profile
+      // Entitlements dictionary, not a one-key replacement plist.
+      if (entitlements) zsignArgs.push("-e", entitlementsPath);
+      zsignArgs.push(
         // Zsign defaults to ZIP level 0 (store/no compression). Recompress
         // signed large IPAs so the expanded app bundle does not exceed the
         // output guard merely because the source IPA was originally compressed.
         "-z", "3",
         "-o", outputPath, inputPath,
-      ], { timeout: 15 * 60 * 1000, maxBuffer: 8 * 1024 * 1024 });
+      );
+      const signingResult = await execFileAsync("zsign", zsignArgs, { timeout: 15 * 60 * 1000, maxBuffer: 8 * 1024 * 1024 });
       zsignOutput = String(signingResult.stdout || "").slice(-3000);
       zsignErrorOutput = String(signingResult.stderr || "").slice(-3000);
     } catch (error) {

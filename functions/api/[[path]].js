@@ -420,6 +420,28 @@ function readProvisioningProfileMetadata(profileBytes) {
   const xml = eContentNode.value
   if (!xml.includes('<plist')) throw new Error('Provisioning profile XML içeriği bulunamadı.')
 
+  // Preserve the complete entitlement dictionary from Apple's signed profile.
+  // zsign's -e option replaces its default entitlement source, so never pass
+  // a one-key plist that would drop application-identifier/keychain groups.
+  const entitlementsKey = xml.search(/<key>Entitlements<\\/key>\\s*<dict>/)
+  let entitlementsXml = ''
+  if (entitlementsKey >= 0) {
+    const dictStart = xml.indexOf('<dict>', entitlementsKey)
+    const dictTokens = /<\\/?dict\\s*>/g
+    dictTokens.lastIndex = dictStart
+    let depth = 0
+    let token
+    while ((token = dictTokens.exec(xml))) {
+      if (token[0].startsWith('</')) depth -= 1
+      else depth += 1
+      if (depth === 0) {
+        entitlementsXml = xml.slice(dictStart, dictTokens.lastIndex)
+        break
+      }
+    }
+  }
+  if (!entitlementsXml) throw new Error('Provisioning profile Entitlements sözlüğü okunamadı.')
+
   const stringFor = (key) => {
     const match = xml.match(new RegExp('<key>' + key + '</key>\\s*<string>([^<]*)</string>'))
     return match ? match[1].trim() : ''
@@ -2820,6 +2842,9 @@ async function handleRequest({ request, env, params }) {
           const signingForm = new FormData()
           signingForm.append('p12', new File([p12Bytes], 'certificate.p12', { type: 'application/x-pkcs12' }))
           signingForm.append('mobileprovision', new File([profileBytes], 'profile.mobileprovision', { type: 'application/octet-stream' }))
+          if (requestIncreasedMemoryLimit) {
+            signingForm.append('entitlements', new File([profileMetadata.entitlementsXml], 'entitlements.plist', { type: 'application/xml' }))
+          }
           signingForm.append('p12_password', password)
           signingForm.append('ipa_source_token', sourceToken)
           signingForm.append('ipa_size', String(ipaObject.size))

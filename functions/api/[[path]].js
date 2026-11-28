@@ -489,6 +489,325 @@ function readP12SigningIdentity(p12Bytes, password) {
   return { commonName, serialNumber }
 }
 
+
+const RAM_APP_PROFILES = [
+  {
+    key: 'melonx',
+    name: 'MeloNX',
+    sourceBundleIdentifier: 'com.stossy11.MeloNX',
+    bundleIdentifier: 'com.mehmetipa.melonx',
+    filePattern: /melonx/i
+  },
+  {
+    key: 'armsx3',
+    name: 'ARMSX3',
+    sourceBundleIdentifier: 'com.armsx3.ARMSX3',
+    bundleIdentifier: 'com.mehmetipa.armsx3',
+    filePattern: /armsx3/i
+  },
+  {
+    key: 'madeira',
+    name: 'Madeira',
+    sourceBundleIdentifier: 'com.willfaust.mythicemu',
+    bundleIdentifier: 'com.mehmetipa.madeira',
+    filePattern: /madeira/i
+  }
+]
+
+function resolveRamAppProfile(fileName) {
+  const name = String(fileName || '')
+  return RAM_APP_PROFILES.find(app => app.filePattern.test(name)) || null
+}
+
+async function retireAppleAdHocAppProfiles(env, deviceId, reason = 'device_disabled') {
+  if (!deviceId) return { ok: true, skipped: true }
+  const { results = [] } = await env.DB.prepare(
+    'SELECT id, apple_profile_id, profile_key FROM device_app_profiles WHERE device_id = ?'
+  ).bind(deviceId).all()
+  const outcomes = []
+  for (const profile of results) {
+    let deletionError = null
+    if (profile.apple_profile_id) {
+      try {
+        await appleApiFetch(env, '/v1/profiles/' + encodeURIComponent(profile.apple_profile_id), { method: 'DELETE' })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Apple RAM provisioning profile silinemedi.'
+        if (!message.startsWith('Apple API 404:')) deletionError = message
+      }
+    }
+    if (!deletionError && profile.profile_key && env.CERTS && typeof env.CERTS.delete === 'function') {
+      await env.CERTS.delete(profile.profile_key).catch(() => {})
+    }
+    await env.DB.prepare(
+      "UPDATE device_app_profiles SET apple_profile_id = CASE WHEN ? = 1 THEN NULL ELSE apple_profile_id END, profile_key = CASE WHEN ? = 1 THEN NULL ELSE profile_key END, profile_iv = CASE WHEN ? = 1 THEN NULL ELSE profile_iv END, profile_status = ?, profile_last_error = ?, profile_updated_at = ? WHERE id = ?"
+    ).bind(
+      deletionError ? 0 : 1, deletionError ? 0 : 1, deletionError ? 0 : 1,
+      deletionError ? 'delete_pending' : 'disabled',
+      deletionError ? (deletionError + ' [' + reason + ']').slice(0, 500) : null,
+      new Date().toISOString(), profile.id
+    ).run()
+    outcomes.push({ id: profile.id, ok: !deletionError, error: deletionError })
+  }
+  return { ok: outcomes.every(item => item.ok), profiles: outcomes }
+}
+
+async function ensureAppleAdHocAppProfile(env, device, app) {
+  if (!device?.id || !device.apple_device_id || !app?.bundleIdentifier) {
+    return { ok: false, pending: true, reason: 'device_or_app_identifier_missing' }
+  }
+  if (device.status !== 'approved') {
+    return { ok: false, pending: true, reason: 'local_device_not_approved' }
+  }
+
+  const now = new Date().toISOString()
+  await env.DB.prepare(
+    "INSERT OR IGNORE INTO device_app_profiles (id, device_id, bundle_identifier, profile_status, created_at) VALUES (?, ?, ?, 'pending', ?)"
+  ).bind(randomId(), device.id, app.bundleIdentifier, now).run()
+  let row = await env.DB.prepare(
+    'SELECT id, device_id, bundle_identifier, apple_profile_id, profile_key, profile_iv, profile_name, profile_expires_at, profile_certificate_serial, profile_status, profile_last_error, profile_last_attempt_at FROM device_app_profiles WHERE device_id = ? AND bundle_identifier = ? LIMIT 1'
+  ).bind(device.id, app.bundleIdentifier).first()
+  if (!row) throw new Error('RAM uygulama profil kaydı oluşturulamadı.')
+
+  if (row.profile_status === 'creating' && row.profile_last_attempt_at &&
+      Date.now() - new Date(row.profile_last_attempt_at).getTime() < 5 * 60 * 1000) {
+    return { ok: false, pending: true, reason: 'app_profile_creation_already_running' }
+  }
+
+  let createdAppleProfileId = ''
+  let storedObjectKey = ''
+  try {
+    const liveDevice = await appleApiFetch(
+      env,
+      '/v1/devices/' + encodeURIComponent(device.apple_device_id) +
+        '?fields%5Bdevices%5D=name%2Cplatform%2Cudid%2Cstatus'
+    )
+    const liveStatus = String(liveDevice.data?.attributes?.status || '').toUpperCase()
+    const liveUdid = String(liveDevice.data?.attributes?.udid || '').trim().toUpperCase()
+    if (liveUdid !== String(device.udid || '').trim().toUpperCase()) {
+      throw new Error(app.name + ': Apple cihazının UDID bilgisi yerel kayıtla eşleşmiyor.')
+    }
+    if (liveStatus !== 'ENABLED') {
+      return {
+        ok: false,
+        pending: true,
+        apple_status: liveStatus,
+        error: liveStatus === 'PROCESSING'
+          ? app.name + ': Apple cihaz kaydı hâlâ işleniyor.'
+          : app.name + ': Apple cihazı ENABLED durumunda değil.'
+      }
+    }
+
+    const context = await loadAppleAdHocProfileContext(env)
+    const cachedIsUsable =
+      row.profile_status === 'active' &&
+      !!row.apple_profile_id && !!row.profile_key && !!row.profile_iv &&
+      !!row.profile_expires_at &&
+      new Date(row.profile_expires_at).getTime() > Date.now() &&
+      normalizeAppleSerial(row.profile_certificate_serial) === context.identity.serialNumber
+
+    if (cachedIsUsable) {
+      const stored = await env.CERTS.get(row.profile_key)
+      if (stored) {
+        try {
+          const appleProfile = await appleApiFetch(
+            env,
+            '/v1/profiles/' + encodeURIComponent(row.apple_profile_id) +
+              '?fields%5Bprofiles%5D=profileState%2CexpirationDate'
+          )
+          const attrs = appleProfile.data?.attributes || {}
+          const active = String(attrs.profileState || '').toUpperCase() === 'ACTIVE' &&
+            (!attrs.expirationDate || new Date(attrs.expirationDate).getTime() > Date.now())
+          if (active) {
+            const encrypted = await stored.arrayBuffer()
+            const profileBytes = await decryptBytes(encrypted, row.profile_iv, env.SIGNING_ENCRYPTION_KEY)
+            const metadata = readProvisioningProfileMetadata(profileBytes)
+            const hasDevice = metadata.deviceUdis.some(value =>
+              value.replace(/-/g, '') === String(device.udid || '').replace(/-/g, '').toUpperCase()
+            )
+            if (metadata.bundleIdentifier === app.bundleIdentifier &&
+                metadata.increasedMemoryLimit && hasDevice &&
+                new Date(metadata.expiresAt).getTime() > Date.now()) {
+              return {
+                ok: true, unchanged: true, status: 'active',
+                profile_id: row.apple_profile_id,
+                profile_key: row.profile_key,
+                profile_iv: row.profile_iv,
+                bundle_identifier: app.bundleIdentifier
+              }
+            }
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : 'RAM profile doğrulanamadı.'
+          if (!message.startsWith('Apple API 404:')) throw error
+        }
+      }
+    }
+
+    if (row.apple_profile_id) {
+      try {
+        await appleApiFetch(env, '/v1/profiles/' + encodeURIComponent(row.apple_profile_id), { method: 'DELETE' })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Eski RAM profili silinemedi.'
+        if (!message.startsWith('Apple API 404:')) throw error
+      }
+    }
+    if (row.profile_key) await env.CERTS.delete(row.profile_key).catch(() => {})
+
+    const attemptAt = new Date().toISOString()
+    const lock = await env.DB.prepare(
+      "UPDATE device_app_profiles SET apple_profile_id = NULL, profile_key = NULL, profile_iv = NULL, profile_status = 'creating', profile_last_error = NULL, profile_last_attempt_at = ? WHERE id = ? AND (profile_status != 'creating' OR profile_last_attempt_at IS NULL OR julianday(profile_last_attempt_at) < julianday('now', '-5 minutes'))"
+    ).bind(attemptAt, row.id).run()
+    if (Number(lock.meta?.changes || 0) !== 1) {
+      return { ok: false, pending: true, reason: 'app_profile_creation_already_running' }
+    }
+
+    const resources = await getAppleAdHocProfileResources(env, context, app.bundleIdentifier)
+    const udidSuffix = String(device.udid || '').replace(/[^A-F0-9]/gi, '').slice(-8)
+    const profileName = ('Mehmet IPA RAM ' + app.name + ' ' + udidSuffix).slice(0, 100)
+    let created
+    let reusedExistingAppleProfile = false
+    try {
+      created = await appleApiFetch(env, '/v1/profiles', {
+        method: 'POST',
+        body: {
+          data: {
+            type: 'profiles',
+            attributes: { name: profileName, profileType: 'IOS_APP_ADHOC' },
+            relationships: {
+              bundleId: { data: { type: 'bundleIds', id: resources.bundle.id } },
+              certificates: { data: [{ type: 'certificates', id: resources.certificate.id }] },
+              devices: { data: [{ type: 'devices', id: device.apple_device_id }] }
+            }
+          }
+        }
+      })
+    } catch (createError) {
+      const createMessage = createError instanceof Error ? createError.message : String(createError)
+      if (!createMessage.includes('Apple API 409:')) throw createError
+      const list = await appleApiFetch(
+        env,
+        '/v1/profiles?filter%5Bname%5D=' + encodeURIComponent(profileName) +
+          '&filter%5BprofileType%5D=IOS_APP_ADHOC&limit=200&fields%5Bprofiles%5D=name%2CprofileType%2CprofileState%2CprofileContent%2Cuuid%2CexpirationDate'
+      )
+      let reusable = null
+      for (const candidate of (list.data || [])) {
+        const candidateId = String(candidate.id || '')
+        const attrs = candidate.attributes || {}
+        if (!candidateId || String(attrs.name || '') !== profileName ||
+            String(attrs.profileState || '').toUpperCase() !== 'ACTIVE') continue
+        let content = attrs.profileContent || ''
+        let fullAttrs = attrs
+        if (!content) {
+          const detail = await appleApiFetch(
+            env,
+            '/v1/profiles/' + encodeURIComponent(candidateId) +
+              '?fields%5Bprofiles%5D=name%2CprofileType%2CprofileState%2CprofileContent%2Cuuid%2CexpirationDate'
+          )
+          fullAttrs = detail.data?.attributes || attrs
+          content = fullAttrs.profileContent || ''
+        }
+        const normalized = String(content).replace(/\s/g, '')
+        if (!/^[A-Za-z0-9+/]+={0,2}$/.test(normalized) || normalized.length % 4 !== 0) continue
+        try {
+          const bytes = Uint8Array.from(atob(normalized), char => char.charCodeAt(0))
+          const meta = readProvisioningProfileMetadata(bytes)
+          const hasDevice = meta.deviceUdis.some(value =>
+            value.replace(/-/g, '') === String(device.udid || '').replace(/-/g, '').toUpperCase()
+          )
+          if (meta.bundleIdentifier === app.bundleIdentifier && meta.increasedMemoryLimit &&
+              hasDevice && new Date(meta.expiresAt).getTime() > Date.now()) {
+            reusable = { data: { id: candidateId, attributes: fullAttrs } }
+            break
+          }
+        } catch {}
+      }
+      if (!reusable) throw new Error(createMessage + ' Aynı isimli Apple profili bulundu ancak bu UDID ve Increased Memory Limit yetkisi doğrulanamadı.')
+      created = reusable
+      reusedExistingAppleProfile = true
+    }
+
+    const profileId = String(created.data?.id || '')
+    if (!profileId) throw new Error('Apple ' + app.name + ' RAM profili için ID döndürmedi.')
+    if (!reusedExistingAppleProfile) createdAppleProfileId = profileId
+    let profileContent = created.data?.attributes?.profileContent || ''
+    let profileAttributes = created.data?.attributes || {}
+    if (!profileContent) {
+      const detail = await appleApiFetch(
+        env,
+        '/v1/profiles/' + encodeURIComponent(profileId) +
+          '?fields%5Bprofiles%5D=name%2CprofileType%2CprofileState%2CprofileContent%2Cuuid%2CexpirationDate'
+      )
+      profileAttributes = detail.data?.attributes || profileAttributes
+      profileContent = profileAttributes.profileContent || ''
+    }
+    if (String(profileAttributes.profileState || '').toUpperCase() !== 'ACTIVE') {
+      throw new Error('Apple ' + app.name + ' RAM profili ACTIVE durumda değil.')
+    }
+    const normalizedContent = String(profileContent || '').replace(/\s/g, '')
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(normalizedContent) || normalizedContent.length % 4 !== 0) {
+      throw new Error('Apple ' + app.name + ' RAM profili Base64 içeriği geçersiz.')
+    }
+    const profileBytes = Uint8Array.from(atob(normalizedContent), char => char.charCodeAt(0))
+    const metadata = readProvisioningProfileMetadata(profileBytes)
+    const requestedUdid = String(device.udid || '').replace(/-/g, '').toUpperCase()
+    const hasDevice = metadata.deviceUdis.some(value => value.replace(/-/g, '') === requestedUdid)
+    if (metadata.bundleIdentifier !== app.bundleIdentifier) {
+      throw new Error('Apple ' + app.name + ' profili beklenen Bundle ID ile eşleşmiyor: ' + metadata.bundleIdentifier)
+    }
+    if (!metadata.increasedMemoryLimit) {
+      throw new Error('Apple ' + app.name + ' App ID üzerinde Increased Memory Limit etkin değil. Apple Developer capability ayarını kontrol et.')
+    }
+    if (!hasDevice) throw new Error('Apple ' + app.name + ' RAM profili bu üyenin UDID bilgisini içermiyor.')
+    if (new Date(metadata.expiresAt).getTime() <= Date.now()) throw new Error('Apple ' + app.name + ' RAM profilinin süresi dolmuş.')
+    validateSigningMaterials(context.p12Bytes, profileBytes, context.password)
+
+    const objectKey = 'device-app-profiles/' + device.id + '/' + app.key + '/' + randomId() + '.mobileprovision.enc'
+    storedObjectKey = objectKey
+    const encrypted = await encryptBytes(profileBytes, env.SIGNING_ENCRYPTION_KEY)
+    await env.CERTS.put(objectKey, encrypted.ciphertext, {
+      httpMetadata: { contentType: 'application/octet-stream' },
+      customMetadata: { encryption: 'AES-256-GCM', iv: encrypted.iv }
+    })
+    const updatedAt = new Date().toISOString()
+    await env.DB.prepare(
+      "UPDATE device_app_profiles SET apple_profile_id = ?, profile_key = ?, profile_iv = ?, profile_name = ?, profile_expires_at = ?, profile_certificate_serial = ?, profile_status = 'active', profile_last_error = NULL, profile_updated_at = ?, profile_last_attempt_at = ? WHERE id = ?"
+    ).bind(
+      profileId, objectKey, encrypted.iv, profileAttributes.name || profileName,
+      metadata.expiresAt, context.identity.serialNumber, updatedAt, updatedAt, row.id
+    ).run()
+    return {
+      ok: true, status: 'active', profile_id: profileId,
+      profile_key: objectKey, profile_iv: encrypted.iv,
+      bundle_identifier: app.bundleIdentifier,
+      expires_at: metadata.expiresAt
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : app.name + ' RAM profili oluşturulamadı.'
+    if (storedObjectKey) await env.CERTS.delete(storedObjectKey).catch(() => {})
+    if (createdAppleProfileId) {
+      try { await appleApiFetch(env, '/v1/profiles/' + encodeURIComponent(createdAppleProfileId), { method: 'DELETE' }) } catch {}
+    }
+    await env.DB.prepare(
+      "UPDATE device_app_profiles SET profile_status = 'error', profile_last_error = ?, profile_last_attempt_at = ? WHERE id = ?"
+    ).bind(message.slice(0, 500), new Date().toISOString(), row.id).run().catch(() => {})
+    return { ok: false, pending: false, error: message }
+  }
+}
+
+async function ensureRamProfilesForDevice(env, device) {
+  const results = []
+  for (const app of RAM_APP_PROFILES) {
+    const result = await ensureAppleAdHocAppProfile(env, device, app)
+    results.push({
+      app: app.name,
+      ok: !!result.ok,
+      pending: !!result.pending,
+      error: result.error || null
+    })
+  }
+  return results
+}
+
 async function loadAppleAdHocProfileContext(env) {
   if (!env.CERTS || !env.SIGNING_ENCRYPTION_KEY) {
     throw new Error('Özel sertifika kasası veya şifreleme anahtarı bağlı değil.')
@@ -522,7 +841,7 @@ async function loadAppleAdHocProfileContext(env) {
   return { cert, p12Bytes, profileBytes, password, identity, profile }
 }
 
-async function getAppleAdHocProfileResources(env, context) {
+async function getAppleAdHocProfileResources(env, context, bundleIdentifier = context.profile.bundleIdentifier) {
   // Apple may not return wildcard identifiers through filter[identifier].
   // List the account's Bundle IDs and perform the exact identifier match locally.
   const bundlePath = '/v1/bundleIds?limit=200&fields%5BbundleIds%5D=identifier%2Cname%2Cplatform'
@@ -533,7 +852,7 @@ async function getAppleAdHocProfileResources(env, context) {
     appleApiFetch(env, certificatePath)
   ])
   const bundle = (bundleResponse.data || []).find(item =>
-    String(item.attributes?.identifier || '') === context.profile.bundleIdentifier &&
+    String(item.attributes?.identifier || '') === bundleIdentifier &&
     ['IOS', 'UNIVERSAL'].includes(String(item.attributes?.platform || '').toUpperCase())
   )
   if (!bundle) {
@@ -541,7 +860,7 @@ async function getAppleAdHocProfileResources(env, context) {
       String(item.attributes?.identifier || '') + ' (' + String(item.attributes?.platform || 'unknown') + ')'
     ).slice(0, 25)
     throw new Error(
-      'Apple Developer hesabında ' + context.profile.bundleIdentifier +
+      'Apple Developer hesabında ' + bundleIdentifier +
       ' App ID bulunamadı. Listelenen App ID sayısı: ' + (bundleResponse.data || []).length +
       '. Görülenler: ' + (identifiers.join(', ') || 'Apple API boş liste döndürdü.')
     )
@@ -588,7 +907,10 @@ async function retireAppleProvisioningProfile(env, device, reason = 'device_disa
     appleDeleteError ? (appleDeleteError + ' [' + reason + ']').slice(0, 500) : null,
     updatedAt, device.id
   ).run()
-  return { ok: !appleDeleteError, deleted: !appleDeleteError, error: appleDeleteError }
+  const appProfiles = reason === 'apple_profile_not_active'
+    ? { ok: true, skipped: true }
+    : await retireAppleAdHocAppProfiles(env, device.id, reason)
+  return { ok: !appleDeleteError && appProfiles.ok, deleted: !appleDeleteError, error: appleDeleteError || null, app_profiles: appProfiles }
 }
 
 async function ensureAppleAdHocProfile(env, device) {
@@ -655,7 +977,8 @@ async function ensureAppleAdHocProfile(env, device) {
         const appleProfileActive = String(attributes.profileState || '').toUpperCase() === 'ACTIVE'
         const appleProfileExpiry = attributes.expirationDate ? new Date(attributes.expirationDate).getTime() : 0
         if (appleProfileActive && appleProfileExpiry > Date.now()) {
-          return { ok: true, unchanged: true, status: 'active', profile_id: device.apple_profile_id }
+          const ramProfiles = await ensureRamProfilesForDevice(env, device)
+          return { ok: true, unchanged: true, status: 'active', profile_id: device.apple_profile_id, ram_profiles: ramProfiles }
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Apple profile status could not be verified.'
@@ -810,7 +1133,8 @@ async function ensureAppleAdHocProfile(env, device) {
     if (previousProfileId && previousProfileId !== profileId) {
       try { await appleApiFetch(env, '/v1/profiles/' + encodeURIComponent(previousProfileId), { method: 'DELETE' }) } catch {}
     }
-    return { ok: true, status: 'active', profile_id: profileId, profile_name: profileAttributes.name || profileName, expires_at: metadata.expiresAt }
+    const ramProfiles = await ensureRamProfilesForDevice(env, device)
+    return { ok: true, status: 'active', profile_id: profileId, profile_name: profileAttributes.name || profileName, expires_at: metadata.expiresAt, ram_profiles: ramProfiles }
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Apple Ad Hoc profili oluşturulamadı.'
     if (storedObjectKey) await env.CERTS.delete(storedObjectKey).catch(() => {})
@@ -2693,6 +3017,10 @@ async function handleRequest({ request, env, params }) {
           jobId = String(body.job_id || '')
           const ipaName = String(body.file_name || '').trim().slice(0, 180)
           const requestIncreasedMemoryLimit = body.increased_memory_limit === true
+          const ramApp = requestIncreasedMemoryLimit ? resolveRamAppProfile(ipaName) : null
+          if (requestIncreasedMemoryLimit && !ramApp) {
+            throw new Error('Increased Memory Limit şu anda yalnızca MeloNX, ARMSX3 ve Madeira IPA dosyaları için kullanılabilir. Dosya adında uygulama adını koru veya normal imzalama için bu seçeneği kapat.')
+          }
           if (!/^[0-9a-f-]{36}$/i.test(jobId)) return json({ success: false, error: 'İmza işlem kimliği geçersiz.' }, 400)
           if (!ipaName.toLowerCase().endsWith('.ipa')) return json({ success: false, error: 'Geçerli bir IPA dosyası seç.' }, 400)
 
@@ -2811,23 +3139,34 @@ async function handleRequest({ request, env, params }) {
             "INSERT INTO signing_logs (id, user_id, username, mode, ipa_name, status, created_at) VALUES (?, ?, ?, 'vip', ?, 'started', ?)"
           ).bind(logId, session.sub, member.username, ipaName, createdAt).run()
 
+          const selectedAppProfile = requestIncreasedMemoryLimit
+            ? await ensureAppleAdHocAppProfile(env, signingDevice, ramApp)
+            : null
+          if (requestIncreasedMemoryLimit && (!selectedAppProfile?.ok || !selectedAppProfile.profile_key || !selectedAppProfile.profile_iv)) {
+            throw new Error(selectedAppProfile?.error || ramApp.name + ' için bu UDID üzerinde Increased Memory Limit profili hazır değil. ' + (selectedAppProfile?.pending ? 'Apple cihaz/profil işlemi tamamlanınca yeniden dene.' : 'Apple Developer App ID capability ayarını ve profil durumunu kontrol et.'))
+          }
+          const signingProfileKey = requestIncreasedMemoryLimit ? selectedAppProfile.profile_key : signingDevice.profile_key
+          const signingProfileIv = requestIncreasedMemoryLimit ? selectedAppProfile.profile_iv : signingDevice.profile_iv
           const [p12Object, profileObject] = await Promise.all([
             env.CERTS.get(cert.p12_key),
-            env.CERTS.get(signingDevice.profile_key),
+            env.CERTS.get(signingProfileKey),
           ])
-          if (!p12Object || !profileObject) throw new Error('P12 veya cihaza özel Ad Hoc profile dosyası kasada bulunamadı.')
+          if (!p12Object || !profileObject) throw new Error('P12 veya bu uygulamaya ait cihaza özel Ad Hoc profile dosyası kasada bulunamadı.')
           const [encryptedP12, encryptedProfile] = await Promise.all([
             p12Object.arrayBuffer(),
             profileObject.arrayBuffer(),
           ])
           const [p12Bytes, profileBytes, password] = await Promise.all([
             decryptBytes(encryptedP12, cert.p12_iv, env.SIGNING_ENCRYPTION_KEY),
-            decryptBytes(encryptedProfile, signingDevice.profile_iv, env.SIGNING_ENCRYPTION_KEY),
+            decryptBytes(encryptedProfile, signingProfileIv, env.SIGNING_ENCRYPTION_KEY),
             decryptSecret(cert.password_ciphertext, cert.password_iv, env.SIGNING_ENCRYPTION_KEY),
           ])
           const profileMetadata = readProvisioningProfileMetadata(profileBytes)
+          if (requestIncreasedMemoryLimit && profileMetadata.bundleIdentifier !== ramApp.bundleIdentifier) {
+            throw new Error(ramApp.name + ' için Apple profilinin Bundle ID eşleşmiyor. Beklenen: ' + ramApp.bundleIdentifier + ', gelen: ' + profileMetadata.bundleIdentifier)
+          }
           if (requestIncreasedMemoryLimit && !profileMetadata.increasedMemoryLimit) {
-            throw new Error("Bu cihazın Apple Ad Hoc profilinde Increased Memory Limit yetkisi yok. Apple bu entitlement'ı profile eklemeden bu seçeneği kullanamayız. Normal imzalama için seçeneği kapat.")
+            throw new Error(ramApp.name + ' için Apple Ad Hoc profilinde Increased Memory Limit yetkisi yok. Apple Developer App ID capability ve yeniden oluşturulan profili kontrol et.')
           }
           if (!profileMetadata.deviceUdis.some(value => value.replace(/-/g, '') === signingDevice.udid.replace(/-/g, ''))) {
             throw new Error("Cihaza özel Ad Hoc profile içinde bu iPhone'un UDID bilgisi yok.")
@@ -2850,6 +3189,7 @@ async function handleRequest({ request, env, params }) {
           signingForm.append('ipa_source_token', sourceToken)
           signingForm.append('ipa_size', String(ipaObject.size))
           signingForm.append('ipa_name', ipaName)
+          if (requestIncreasedMemoryLimit) signingForm.append('bundle_id', ramApp.bundleIdentifier)
           signingForm.append('job_id', jobId)
 
           await writeProgress(4, 64, 'Zsign motoru başlatılıyor', '04/05 · Bu iş için ayrılmış özel Container başlatılıyor.')

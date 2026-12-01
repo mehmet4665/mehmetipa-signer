@@ -12,9 +12,9 @@ const pages = [
   {
     route: 'app',
     output: 'index.html',
-    title: 'Mehmet IPA - iOS IPA İmzalama',
+    title: 'Mehmet IPA | iOS IPA İmzalama ve Oyun Rehberleri',
     description:
-      'Mehmet IPA ile iOS IPA dosyalarını tarayıcıda yerel olarak imzalayın.',
+      'Mehmet IPA ile iOS IPA dosyalarını tarayıcıda imzala; üyelik ve VIP erişimini yönet, oyun kataloğunu ve iOS rehberlerini keşfet.',
     canonical: 'https://mehmetipa-signer.pages.dev/',
   },
   {
@@ -82,18 +82,25 @@ try {
     if (page.route !== 'app') {
       const pageSchema = JSON.stringify({
         '@context': 'https://schema.org',
-        '@type': 'WebPage',
-        name: page.title,
-        description: page.description,
-        url: page.canonical,
-        isPartOf: { '@id': 'https://mehmetipa-signer.pages.dev/#website' },
-        author: {
-          '@type': 'Person',
-          name: 'Mehmet IPA',
-          url: 'https://github.com/mehmet4665/mehmetipa-signer',
-        },
-        inLanguage: 'tr',
-        dateModified: '2026-09-18',
+        '@graph': [
+          {
+            '@type': 'WebSite',
+            '@id': 'https://mehmetipa-signer.pages.dev/#website',
+            url: 'https://mehmetipa-signer.pages.dev/',
+            name: 'Mehmet IPA',
+            alternateName: ['MehmetIPA', 'Mehmet IPA iOS', 'mehmetipa-signer.pages.dev'],
+            inLanguage: 'tr-TR',
+          },
+          {
+            '@type': 'WebPage',
+            '@id': `${page.canonical}#webpage`,
+            name: page.title,
+            description: page.description,
+            url: page.canonical,
+            isPartOf: { '@id': 'https://mehmetipa-signer.pages.dev/#website' },
+            inLanguage: 'tr-TR',
+          },
+        ],
       })
       html = html.replace(
         /<script type="application\/ld\+json">[\s\S]*?<\/script>/,

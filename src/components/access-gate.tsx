@@ -2,6 +2,7 @@ import * as React from 'react'
 import { SylvaSigner } from '@/components/sylva-signer'
 import { Capacitor, CapacitorHttp } from '@capacitor/core'
 import { useAppLanguage } from '@/lib/app-language'
+import { SeoLandingContent } from '@/components/seo-landing-content'
 
 type User = {
   id: string
@@ -1463,6 +1464,7 @@ if (view === 'method' && user?.role === 'member') return <main className="relati
           <a href="https://t.me/ajandare" target="_blank" rel="noopener noreferrer" className="mt-4 inline-flex rounded-xl border border-sky-400/30 bg-sky-400/10 px-4 py-2.5 text-sm font-semibold text-sky-200 sm:mt-0">Telegram destek · @ajandare</a>
         </div>
       </section>
+      <SeoLandingContent />
       <section id="member-access" className="mi-vip scroll-mt-6 my-8 overflow-hidden rounded-[28px] border border-violet-300/20 bg-[radial-gradient(circle_at_90%_5%,rgba(34,211,238,.10),transparent_32%),linear-gradient(125deg,rgba(91,33,182,.20),rgba(30,41,92,.18)_55%,rgba(8,145,178,.10))] p-6 text-center shadow-[0_25px_70px_rgba(0,0,0,.18)] sm:p-9">
         <p className="text-xs font-bold uppercase tracking-[0.2em] text-violet-300"><span data-locale="tr">MEHMET IPA ÜYELİĞİ</span><span data-locale="en" hidden>MEHMET IPA MEMBERSHIP</span></p>
         <h2 className="mt-3 text-2xl font-extrabold tracking-tight text-white sm:text-3xl"><span data-locale="tr">Üyelik alanına hoş geldin</span><span data-locale="en" hidden>Welcome to the member area</span></h2>

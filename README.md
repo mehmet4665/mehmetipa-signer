@@ -1,6 +1,8 @@
 # Mehmet IPA
 
-Mehmet IPA is an iOS IPA signing platform with a browser-based local signing workflow and an account portal.
+**Official website:** [Mehmet IPA – iOS IPA İmzalama ve Oyun Rehberleri](https://mehmetipa-signer.pages.dev/)
+
+Mehmet IPA brings browser-based iOS IPA signing tools, member and VIP access, a public game catalogue, and practical iOS guides together in one platform. The normal browser signing workflow runs locally using zsign compiled to WebAssembly.
 
 ## Current architecture
 
